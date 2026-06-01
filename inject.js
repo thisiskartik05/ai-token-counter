@@ -2,61 +2,62 @@
   const { fetch: originalFetch } = window;
 
   window.fetch = async (...args) => {
+    let url = "";
+    if (typeof args[0] === "string") {
+      url = args[0];
+    } else if (args[0] && args[0].url) {
+      url = args[0].url;
+    }
+
     const response = await originalFetch(...args);
-    const url = args[0];
+    if (!url) return response;
 
-    if (typeof url !== "string") return response;
-
-    // 1. CLAUDE INTERCEPTION
-    if (url.includes("/api/organizations") && url.includes("/usage")) {
-      const clone = response.clone();
-      clone
-        .json()
-        .then((data) => {
-          window.postMessage({ type: "CLAUDE_USAGE_DATA", data }, "*");
-        })
-        .catch(() => {});
-    }
-
-    if (url.includes("/api/conversations") && url.includes("/completion")) {
-      handleStreamResponse(response.clone(), "CLAUDE_STREAM_CHUNK");
-    }
-
-    // 2. CHATGPT INTERCEPTION
+    // ChatGPT Stream Interception
     if (url.includes("/backend-api/conversation")) {
-      handleStreamResponse(response.clone(), "CHATGPT_STREAM_CHUNK");
+      handleStream(response.clone(), "CHATGPT_STREAM");
     }
 
-    // 3. GEMINI INTERCEPTION
-    if (url.includes("GeminiUiServer/data/batchedrequest")) {
-      const clone = response.clone();
-      clone
-        .text()
-        .then((text) => {
-          window.postMessage(
-            { type: "GEMINI_BATCHED_RESPONSE", data: text },
-            "*",
-          );
-        })
-        .catch(() => {});
+    // Claude Stream Interception
+    if (url.includes("/api/") && url.includes("/completion")) {
+      handleStream(response.clone(), "CLAUDE_STREAM");
     }
 
     return response;
   };
 
-  // Helper to read active Server-Sent Event (SSE) streams chunk by chunk
-  async function handleStreamResponse(responseClone, messageType) {
+  async function handleStream(responseClone, type) {
     try {
       const reader = responseClone.body.getReader();
       const decoder = new TextDecoder();
+      let buffer = "";
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        window.postMessage({ type: messageType, data: chunk }, "*");
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+
+        for (const line of lines) {
+          const cleanLine = line.trim();
+          if (!cleanLine) continue;
+
+          let rawJson = cleanLine;
+          if (cleanLine.startsWith("data: ")) {
+            rawJson = cleanLine.substring(6).trim();
+          }
+
+          if (rawJson === "[DONE]") continue;
+
+          try {
+            const parsed = JSON.parse(rawJson);
+            window.postMessage({ type, data: parsed }, "*");
+          } catch (e) {}
+        }
       }
-    } catch (e) {
-      console.error("[Omni Counter] Error reading stream:", e);
+    } catch (err) {
+      console.error("[Omni Counter] Stream error:", err);
     }
   }
 })();
